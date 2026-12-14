@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stok Kontrol Aracı</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f4f6f4; color: #182c25; font: 16px/1.55 system-ui, sans-serif; }
+  main { width: min(46rem, calc(100% - 2rem)); margin: clamp(1rem, 7vw, 5rem) auto; }
+  h1 { margin: 0 0 .4rem; font-size: clamp(2rem, 5vw, 3rem); line-height: 1.1; }
+  p { margin: 0 0 1rem; }
+  section { padding: clamp(1rem, 4vw, 2rem); margin-top: 1rem; background: white; border: 1px solid #d9e2dc; border-radius: 14px; }
+  form { display: grid; gap: .65rem; }
+  label { font-weight: 650; }
+  input, button { font: inherit; }
+  input[type=file] { max-width: 100%; }
+  .actions { display: flex; gap: .65rem; flex-wrap: wrap; margin-top: .5rem; }
+  button { cursor: pointer; border: 1px solid #285747; border-radius: 8px; font-weight: 650; padding: .52rem .9rem; background: #285747; color: white; }
+  button.secondary { background: white; color: #285747; }
+  :focus-visible { outline: 3px solid #287b5f; outline-offset: 3px; }
+  [aria-live] { margin-top: 1rem; font-weight: 650; }
+  table { width: 100%; border-collapse: collapse; margin-top: .75rem; }
+  th, td { text-align: left; padding: .55rem .4rem; border-bottom: 1px solid #e2e9e4; overflow-wrap: anywhere; }
+  code { background: #edf3ef; padding: .1em .25em; border-radius: 4px; }
+  .hint { color: #425e51; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Stok Kontrol Aracı</h1>
+  <p>Ürün kodlarını İkas ürün listesinden veya stok özetinden kontrol edin. Stok adedi varsa eksi stokları da bulun.</p>
+  <section aria-label="Stok dosyasını denetle">
+    <form id="stock-form">
+      <label for="stock-file">CSV dosyası</label>
+      <input id="stock-file" type="file" accept=".csv,text/csv" aria-describedby="format">
+      <p class="hint" id="format">İkas ürün CSV’sini doğrudan seçebilirsiniz. Araç <code>SKU</code> veya <code>Ürün Kodu</code> başlığını tanır. Stok kontrolü için <code>Stok</code> sütunu gerekir. Dosya bu tarayıcıda işlenir.</p>
+      <div class="actions">
+        <button type="submit">Dosyayı kontrol et</button>
+        <button class="secondary" type="button" id="example">Örnekle dene</button>
+      </div>
+    </form>
+    <div id="result" role="status" aria-live="polite"></div>
+    <table id="issues" hidden aria-label="Stok kontrolü sonuçları">
+      <thead><tr><th scope="col">Satır</th><th scope="col">Ürün kodu</th><th scope="col">Uyarı</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+</main>
+<script>
+'use strict';
+
+const exampleCsv = [
+  'Ürün Kodu;Ürün Adı;Stok',
+  'ORNEK-01;Örnek eşarp;12',
+  'ORNEK-01;Örnek eşarp;8',
+  ';Örnek şal;6',
+  'ORNEK-03;Örnek şal;-2',
+].join('\r\n');
+
+function parseCsv(text, separator) {
+  const rows = [];
+  const fieldPattern = /"((?:[^"]|"")*)"|([^",;\t\r\n]*)/y;
+  const plainFieldPattern = new RegExp('[^"' + separator + '\\r\\n]*', 'y');
+  let position = 0;
+  let line = 1;
+
+  while (position < text.length) {
+    const values = [];
+    const rowLine = line;
+    while (true) {
+      const pattern = text[position] === '"' ? fieldPattern : plainFieldPattern;
+      pattern.lastIndex = position;
+      const match = pattern.exec(text);
+      if (!match || (pattern === fieldPattern && match[1] === undefined)) {
+        throw new Error(line + '. satırda CSV tırnakları kapanmıyor.');
+      }
+      const value = pattern === fieldPattern ? match[1].replace(/""/g, '"') : match[0];
+      values.push(value);
+      line += (value.match(/\r\n|\r|\n/g) || []).length;
+      position = pattern.lastIndex;
+      if (text[position] !== separator) break;
+      position++;
+    }
+    rows.push({ line: rowLine, values });
+    if (position === text.length) break;
+    if (text[position] === '\r' && text[position + 1] === '\n') position++;
+    else if (text[position] !== '\n' && text[position] !== '\r') {
+      throw new Error(line + '. satırda geçersiz CSV alanı var.');
+    }
+    position++;
+    line++;
+  }
+  return rows.filter(row => row.values.some(value => value.trim()));
+}
+
+function checkStock(csvText) {
+  const text = csvText.replace(/^\uFEFF/, '');
+  const headerText = text.split(/\r\n|\r|\n/).find(line => line.trim()) || '';
+  const headers = value => value.trim().toLocaleLowerCase('tr-TR').replace(/\s+/g, ' ');
+  const separators = [';', ',', '\t'];
+  const formats = [];
+  for (const separator of separators) {
+    try {
+      const [header] = parseCsv(headerText, separator);
+      const columns = header?.values.map(headers) ?? [];
+      if (columns.includes('ürün kodu') || columns.includes('sku')) {
+        formats.push({ separator, columns });
+      }
+    } catch {
+      // Try the next delimiter if this one cannot parse the header.
+    }
+  }
+  formats.sort((left, right) => right.columns.length - left.columns.length);
+  const format = formats[0];
+  if (!format) throw new Error('CSV dosyasında Ürün Kodu veya SKU başlığı bulunamadı.');
+
+  const { separator, columns } = format;
+  const [, ...rows] = parseCsv(text, separator);
+  const codeHeader = columns.includes('ürün kodu') ? 'ürün kodu' : 'sku';
+  if (columns.filter(name => name === codeHeader).length > 1 ||
+      columns.filter(name => name === 'stok').length > 1) {
+    throw new Error('Ürün kodu ve stok başlıkları tekrarlanmamalı.');
+  }
+  const codeIndex = columns.indexOf(codeHeader);
+  const stockIndex = columns.indexOf('stok');
+  const hasStock = stockIndex !== -1;
+  const seen = new Map();
+  const issues = [];
+
+  for (const { line, values } of rows) {
+    const code = (values[codeIndex] ?? '').trim();
+    const report = message => issues.push({ line, code, message });
+    if (values.length !== columns.length) {
+      report('Sütun sayısı başlıkla uyuşmuyor.');
+      continue;
+    }
+    if (!code) report('Ürün kodu boş.');
+    else if (seen.has(code)) report('Ürün kodu tekrarlanıyor. İlk kayıt ' + seen.get(code) + '. satırda.');
+    else seen.set(code, line);
+    if (hasStock) {
+      const stock = values[stockIndex].trim();
+      if (!/^[+-]?\d+$/.test(stock)) report('Stok için tam sayı girilmemiş.');
+      else if (Number(stock) < 0) report('Stok eksi (' + stock + ').');
+    }
+  }
+  return { count: rows.length, issues, hasStock };
+}
+
+function decodeCsv(bytes) {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return new TextDecoder('windows-1254').decode(bytes);
+  }
+}
+
+const form = document.querySelector('#stock-form');
+const fileInput = document.querySelector('#stock-file');
+const result = document.querySelector('#result');
+const table = document.querySelector('#issues');
+const body = table.querySelector('tbody');
+
+function showResults(csv) {
+  body.replaceChildren();
+  table.hidden = true;
+  try {
+    const { count, issues, hasStock } = checkStock(csv);
+    result.textContent = count === 0 ? 'Kontrol edilecek ürün satırı bulunamadı.'
+      : count + ' ürün satırı kontrol edildi. ' + issues.length + ' uyarı bulundu.';
+    if (!hasStock) result.textContent += ' Bu dosyada stok adedi yok, stok kontrolü yapılmadı.';
+    for (const { line, code, message } of issues) {
+      const row = body.insertRow();
+      for (const value of [line, code || '—', message]) row.insertCell().textContent = value;
+    }
+    table.hidden = issues.length === 0;
+  } catch (error) {
+    result.textContent = error.message;
+  }
+}
+
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  const file = fileInput.files[0];
+  if (!file) {
+    table.hidden = true;
+    result.textContent = 'Bir CSV dosyası seçin veya Örnekle dene düğmesine basın.';
+    return;
+  }
+  try {
+    showResults(decodeCsv(await file.arrayBuffer()));
+  } catch {
+    table.hidden = true;
+    result.textContent = 'Dosya okunamadı. Dosyayı tekrar seçin veya CSV UTF-8 biçiminde kaydedin.';
+  }
+});
+
+document.querySelector('#example').addEventListener('click', () => showResults(exampleCsv));
+</script>
+</body>
+</html>
