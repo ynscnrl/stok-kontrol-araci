@@ -18,6 +18,7 @@
   .actions { display: flex; gap: .65rem; flex-wrap: wrap; margin-top: .5rem; }
   button { cursor: pointer; border: 1px solid #285747; border-radius: 8px; font-weight: 650; padding: .52rem .9rem; background: #285747; color: white; }
   button.secondary { background: white; color: #285747; }
+  button:disabled { cursor: default; opacity: .55; }
   :focus-visible { outline: 3px solid #287b5f; outline-offset: 3px; }
   [aria-live] { margin-top: 1rem; font-weight: 650; }
   table { width: 100%; border-collapse: collapse; margin-top: .75rem; }
@@ -45,6 +46,9 @@
       <thead><tr><th scope="col">Satır</th><th scope="col">Ürün kodu</th><th scope="col">Uyarı</th></tr></thead>
       <tbody></tbody>
     </table>
+    <div class="actions">
+      <button class="secondary" type="button" id="download-issues" disabled>Uyarıları CSV olarak indir</button>
+    </div>
   </section>
 </main>
 <script>
@@ -155,15 +159,35 @@ function decodeCsv(bytes) {
   }
 }
 
+function issuesCsv(issues) {
+  const quote = value => '"' + String(value).replace(/"/g, '""') + '"';
+  const rows = issues.map(({ line, code, message }) => {
+    // Keep product codes that start like spreadsheet formulas as literal text.
+    const safeCode = /^[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]/.test(code) ? "'" + code : code;
+    return [line, safeCode, message].map(quote).join(',');
+  });
+  return '\uFEFF' + ['Satır,Ürün Kodu,Uyarı', ...rows].join('\r\n') + '\r\n';
+}
+
 const form = document.querySelector('#stock-form');
 const fileInput = document.querySelector('#stock-file');
 const result = document.querySelector('#result');
 const table = document.querySelector('#issues');
 const body = table.querySelector('tbody');
+const downloadButton = document.querySelector('#download-issues');
+let currentIssues = [];
+let readVersion = 0;
 
-function showResults(csv) {
+function resetResults() {
+  currentIssues = [];
+  downloadButton.disabled = true;
   body.replaceChildren();
   table.hidden = true;
+  result.textContent = '';
+}
+
+function showResults(csv) {
+  resetResults();
   try {
     const { count, issues, hasStock } = checkStock(csv);
     result.textContent = count === 0 ? 'Kontrol edilecek ürün satırı bulunamadı.'
@@ -174,6 +198,8 @@ function showResults(csv) {
       for (const value of [line, code || '—', message]) row.insertCell().textContent = value;
     }
     table.hidden = issues.length === 0;
+    currentIssues = issues;
+    downloadButton.disabled = issues.length === 0;
   } catch (error) {
     result.textContent = error.message;
   }
@@ -181,21 +207,45 @@ function showResults(csv) {
 
 form.addEventListener('submit', async event => {
   event.preventDefault();
+  const version = ++readVersion;
+  resetResults();
   const file = fileInput.files[0];
   if (!file) {
-    table.hidden = true;
     result.textContent = 'Bir CSV dosyası seçin veya Örnekle dene düğmesine basın.';
     return;
   }
   try {
-    showResults(decodeCsv(await file.arrayBuffer()));
+    const bytes = await file.arrayBuffer();
+    if (version === readVersion) showResults(decodeCsv(bytes));
   } catch {
-    table.hidden = true;
-    result.textContent = 'Dosya okunamadı. Dosyayı tekrar seçin veya CSV UTF-8 biçiminde kaydedin.';
+    if (version === readVersion) {
+      result.textContent = 'Dosya okunamadı. Dosyayı tekrar seçin veya CSV UTF-8 biçiminde kaydedin.';
+    }
   }
 });
 
-document.querySelector('#example').addEventListener('click', () => showResults(exampleCsv));
+fileInput.addEventListener('change', () => {
+  readVersion++;
+  resetResults();
+});
+
+document.querySelector('#example').addEventListener('click', () => {
+  readVersion++;
+  showResults(exampleCsv);
+});
+
+downloadButton.addEventListener('click', () => {
+  if (currentIssues.length === 0) return;
+  const blob = new Blob([issuesCsv(currentIssues)], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'stok-uyarilari.csv';
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
 </script>
 </body>
 </html>
